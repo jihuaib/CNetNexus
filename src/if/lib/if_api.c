@@ -215,6 +215,8 @@ void if_api_cache_on_event(const dev_ipc_message_t *msg)
         const if_event_msg_t *evt0 = (const if_event_msg_t *)msg->payload;
         if (evt0->event == IF_EVENT_SMOOTHSTART)
         {
+            /* 收包侧可随时按 ifindex 查找接口，先移除指向旧表项的反向索引。 */
+            g_hash_table_remove_all(g_if_cache_by_ifindex);
             g_hash_table_remove_all(g_if_cache_by_name);
             return;
         }

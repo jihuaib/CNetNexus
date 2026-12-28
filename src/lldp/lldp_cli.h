@@ -12,6 +12,7 @@
 #define LLDP_CLI_GROUP_ID_PROTO 1
 #define LLDP_CLI_GROUP_ID_IF_VIEW 2
 #define LLDP_CLI_GROUP_ID_SHOW 3
+#define LLDP_CLI_GROUP_ID_CLEAR_NEIGHBORS 4
 
 int lldp_cli_handle_config_msg(dev_ipc_message_t *msg);
 

@@ -8,7 +8,9 @@ set(LLDP_SOURCES
     db/lldp_db_interface.c
     work/lldp_worker.c
     work/lldp_packet.c
+    work/lldp_prefix.c
     work/lldp_show.c
+    work/lldp_prefix_show.c
     work/lldp_snmp_report.c
 )
 
@@ -36,3 +38,14 @@ add_custom_command(TARGET netnexus-lldp POST_BUILD
 )
 
 install(TARGETS netnexus-lldp RUNTIME DESTINATION bin)
+
+if(BUILD_TESTING)
+    add_executable(lldp_packet_test ${CMAKE_SOURCE_DIR}/scripts/tests/lldp_packet_test.c work/lldp_packet.c)
+    target_include_directories(lldp_packet_test PRIVATE work)
+    add_test(NAME lldp_packet COMMAND lldp_packet_test)
+
+    add_executable(lldp_prefix_test ${CMAKE_SOURCE_DIR}/scripts/tests/lldp_prefix_test.c work/lldp_prefix.c)
+    target_include_directories(lldp_prefix_test PRIVATE . work)
+    target_link_libraries(lldp_prefix_test PRIVATE utils ${GLIB_LIBRARIES})
+    add_test(NAME lldp_prefix COMMAND lldp_prefix_test)
+endif()

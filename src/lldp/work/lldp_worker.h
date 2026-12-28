@@ -14,6 +14,7 @@
 #include "dev.h"
 #include "if.h"
 #include "lldp_db.h"
+#include "lldp_prefix.h"
 
 typedef struct lldp_iface_state
 {
@@ -31,6 +32,10 @@ typedef struct lldp_iface_state
 
 typedef struct lldp_neighbor
 {
+    uint32_t id;
+    gboolean hidden;
+    uint8_t source_mac[6];
+    lldp_prefix_port_t prefixes;
     char ifname[IF_LOGICAL_NAME_MAX];
     uint8_t chassis_subtype;
     uint16_t chassis_len;
@@ -65,6 +70,8 @@ typedef struct lldp_work_local
     lldp_proto_cfg_t proto;
     GHashTable *interfaces;
     GHashTable *neighbors;
+    uint32_t next_neighbor_id;
+    lldp_prefix_state_t prefixes;
     lldp_stats_t stats;
     pthread_mutex_t lock;
     pthread_t thread;
@@ -108,6 +115,8 @@ int lldp_worker_post_if_event(dev_ipc_message_t *msg);
 int lldp_worker_post_if_down(void);
 int lldp_worker_dispatch_apply(lldp_apply_cmd_t *apply);
 
+void lldp_neighbor_id_text(const uint8_t *data, uint16_t data_len, char *buf, size_t len);
+void lldp_worker_hide_neighbors(void);
 void lldp_worker_lock(void);
 void lldp_worker_unlock(void);
 

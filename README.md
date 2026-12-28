@@ -19,7 +19,7 @@ NetNexus 是一个用 C 实现的模块化网络控制平面实验系统。当�
   - OSPFv2：进程和接口配置、邻居、Router/Network LSA、区域内 SPF、RIB/FIB 路由同步。
   - OSPFv3：IPv6 链路本地邻接、Router/Network/Link/Intra-Area-Prefix LSA、区域内 SPF、IPv6 RIB/FIB 路由同步。
   - LDP：全局/接口使能、hello/hold 定时器、发现与会话基础处理、状态展示。
-  - LLDP：全局/接口使能、timer/hold 配置、接口状态展示。
+  - [LLDP](docs/cli/lldp.md) 支持邻居发现、收发控制和定时配置，可按邻居查询 NVIDIA 不可达前缀、更新历史及原始报文。
   - Tunnel：candidate、NHLFE、FTN、ILM、watch、label 等 MPLS tunnel 状态展示。
 - 运维辅助：日志、core dump、ASAN/Valgrind 脚本、Docker 镜像、GNS3 entrypoint、拓扑驱动 CI。
 

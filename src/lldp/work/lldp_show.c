@@ -44,6 +44,24 @@ static const char *admin_status_str(uint8_t s)
     }
 }
 
+static guint visible_neighbors(void)
+{
+    if (!g_lldp_work_local || !g_lldp_work_local->neighbors)
+    {
+        return 0;
+    }
+    GHashTableIter it;
+    gpointer value;
+    guint count = 0;
+    g_hash_table_iter_init(&it, g_lldp_work_local->neighbors);
+    while (g_hash_table_iter_next(&it, NULL, &value))
+    {
+        const lldp_neighbor_t *n = value;
+        count += !n->hidden;
+    }
+    return count;
+}
+
 static void show_summary(GString *out)
 {
     if (!g_lldp_work_local)
@@ -58,21 +76,22 @@ static void show_summary(GString *out)
     g_string_append_printf(out, "  Hold multiplier: %u\r\n", g_lldp_work_local->proto.hold_multiplier);
     g_string_append_printf(out, "  Interfaces     : %u\r\n",
                            g_lldp_work_local->interfaces ? g_hash_table_size(g_lldp_work_local->interfaces) : 0u);
-    g_string_append_printf(out, "  Neighbors      : %u\r\n",
-                           g_lldp_work_local->neighbors ? g_hash_table_size(g_lldp_work_local->neighbors) : 0u);
+    g_string_append_printf(out, "  Neighbors      : %u\r\n", visible_neighbors());
+    g_string_append_printf(out, "  Unreachable    : %u\r\n", g_hash_table_size(g_lldp_work_local->prefixes.references));
     lldp_worker_unlock();
 }
 
 static void show_interface(GString *out)
 {
+    lldp_worker_lock();
     if (!g_lldp_work_local || !g_lldp_work_local->interfaces || g_hash_table_size(g_lldp_work_local->interfaces) == 0u)
     {
+        lldp_worker_unlock();
         g_string_append(out, "No LLDP-enabled interface\r\n");
         return;
     }
 
 #define LLDP_IF_FMT "%-14s  %-6s  %-10s  %-10s  %-10s  %s\r\n"
-    lldp_worker_lock();
     g_string_append_printf(out, LLDP_IF_FMT, "Interface", "IfIdx", "Link", "Admin", "Enabled", "Port-Desc");
     g_string_append_printf(out, LLDP_IF_FMT, "--------------", "------", "----------", "----------", "----------",
                            "---------");
@@ -92,48 +111,6 @@ static void show_interface(GString *out)
     }
     lldp_worker_unlock();
 #undef LLDP_IF_FMT
-}
-
-static void format_id(const uint8_t *data, uint16_t len, char *out, size_t out_len)
-{
-    if (!out || out_len == 0u)
-    {
-        return;
-    }
-    out[0] = '\0';
-    if (!data || len == 0u)
-    {
-        g_strlcpy(out, "-", out_len);
-        return;
-    }
-
-    int printable = 1;
-    for (uint16_t i = 0; i < len; i++)
-    {
-        if (data[i] < 32u || data[i] > 126u)
-        {
-            printable = 0;
-            break;
-        }
-    }
-    if (printable)
-    {
-        size_t n = len < out_len - 1u ? len : out_len - 1u;
-        memcpy(out, data, n);
-        out[n] = '\0';
-        return;
-    }
-
-    size_t pos = 0u;
-    for (uint16_t i = 0; i < len && pos + 3u < out_len; i++)
-    {
-        int n = snprintf(out + pos, out_len - pos, "%s%02x", i == 0u ? "" : ":", data[i]);
-        if (n <= 0)
-        {
-            break;
-        }
-        pos += (size_t)n;
-    }
 }
 
 static uint32_t remaining_ttl_sec(const lldp_neighbor_t *n)
@@ -170,17 +147,19 @@ static uint32_t age_sec(const lldp_neighbor_t *n)
 
 static void show_neighbors(GString *out)
 {
-    if (!g_lldp_work_local || !g_lldp_work_local->neighbors || g_hash_table_size(g_lldp_work_local->neighbors) == 0u)
+    lldp_worker_lock();
+    if (!visible_neighbors())
     {
+        lldp_worker_unlock();
         g_string_append(out, "No LLDP neighbor\r\n");
         return;
     }
 
-#define LLDP_NBR_FMT "%-14s  %-24s  %-24s  %-24s  %-5s\r\n"
-    lldp_worker_lock();
-    g_string_append_printf(out, LLDP_NBR_FMT, "Interface", "System", "Chassis-ID", "Port-ID", "TTL");
+#define LLDP_NBR_FMT "%-14s  %-24s  %-24s  %-24s  %-5s  %-5s  %s\r\n"
+    g_string_append_printf(out, LLDP_NBR_FMT, "Interface", "System", "Chassis-ID", "Port-ID", "TTL", "ID",
+                           "Unreachable");
     g_string_append_printf(out, LLDP_NBR_FMT, "--------------", "------------------------", "------------------------",
-                           "------------------------", "-----");
+                           "------------------------", "-----", "-----", "-----------");
 
     GHashTableIter it;
     gpointer key = NULL;
@@ -189,14 +168,20 @@ static void show_neighbors(GString *out)
     while (g_hash_table_iter_next(&it, &key, &val))
     {
         const lldp_neighbor_t *n = (const lldp_neighbor_t *)val;
+        if (n->hidden)
+        {
+            continue;
+        }
         char chassis[80];
         char port[80];
-        char ttl[16];
-        format_id(n->chassis_id, n->chassis_len, chassis, sizeof(chassis));
-        format_id(n->port_id, n->port_len, port, sizeof(port));
+        char ttl[16], id[16], count[16];
+        snprintf(id, sizeof(id), "%u", n->id);
+        snprintf(count, sizeof(count), "%u", n->prefixes.active ? n->prefixes.active->len : 0u);
+        lldp_neighbor_id_text(n->chassis_id, n->chassis_len, chassis, sizeof(chassis));
+        lldp_neighbor_id_text(n->port_id, n->port_len, port, sizeof(port));
         snprintf(ttl, sizeof(ttl), "%u", remaining_ttl_sec(n));
         g_string_append_printf(out, LLDP_NBR_FMT, n->ifname, n->system_name[0] ? n->system_name : "-", chassis, port,
-                               ttl);
+                               ttl, id, count);
     }
     lldp_worker_unlock();
 #undef LLDP_NBR_FMT
@@ -204,13 +189,14 @@ static void show_neighbors(GString *out)
 
 static void show_neighbors_detail(GString *out)
 {
-    if (!g_lldp_work_local || !g_lldp_work_local->neighbors || g_hash_table_size(g_lldp_work_local->neighbors) == 0u)
+    lldp_worker_lock();
+    if (!visible_neighbors())
     {
+        lldp_worker_unlock();
         g_string_append(out, "No LLDP neighbor\r\n");
         return;
     }
 
-    lldp_worker_lock();
     GHashTableIter it;
     gpointer key = NULL;
     gpointer val = NULL;
@@ -218,12 +204,19 @@ static void show_neighbors_detail(GString *out)
     while (g_hash_table_iter_next(&it, &key, &val))
     {
         const lldp_neighbor_t *n = (const lldp_neighbor_t *)val;
+        if (n->hidden)
+        {
+            continue;
+        }
         char chassis[160];
         char port[160];
-        format_id(n->chassis_id, n->chassis_len, chassis, sizeof(chassis));
-        format_id(n->port_id, n->port_len, port, sizeof(port));
+        lldp_neighbor_id_text(n->chassis_id, n->chassis_len, chassis, sizeof(chassis));
+        lldp_neighbor_id_text(n->port_id, n->port_len, port, sizeof(port));
 
         g_string_append_printf(out, "Interface: %s\r\n", n->ifname);
+        g_string_append_printf(out, "  Neighbor ID       : %u\r\n", n->id);
+        g_string_append_printf(out, "  Unreachable       : %u\r\n", n->prefixes.active ? n->prefixes.active->len : 0u);
+        g_string_append_printf(out, "  Pending frames    : %u\r\n", n->prefixes.pending_frames);
         g_string_append_printf(out, "  System name       : %s\r\n", n->system_name[0] ? n->system_name : "-");
         g_string_append_printf(out, "  Chassis ID        : %s (subtype %u)\r\n", chassis, n->chassis_subtype);
         g_string_append_printf(out, "  Port ID           : %s (subtype %u)\r\n", port, n->port_subtype);
@@ -257,6 +250,12 @@ static void show_statistics(GString *out)
     g_string_append_printf(out, "  Neighbor updates  : %" G_GUINT64_FORMAT "\r\n", (guint64)s->neighbor_updates);
     g_string_append_printf(out, "  Neighbor deletes  : %" G_GUINT64_FORMAT "\r\n", (guint64)s->neighbor_deletes);
     g_string_append_printf(out, "  Neighbor expires  : %" G_GUINT64_FORMAT "\r\n", (guint64)s->neighbor_expires);
+    const lldp_prefix_state_t *p = &g_lldp_work_local->prefixes;
+    g_string_append_printf(out, "  Unreachable       : %u\r\n", g_hash_table_size(p->references));
+    g_string_append_printf(out, "  Prefix applied    : %" G_GUINT64_FORMAT "\r\n", (guint64)p->applied);
+    g_string_append_printf(out, "  Prefix discarded  : %" G_GUINT64_FORMAT "\r\n", (guint64)p->discarded);
+    g_string_append_printf(out, "  Prefix timeouts   : %" G_GUINT64_FORMAT "\r\n", (guint64)p->timeouts);
+    g_string_append_printf(out, "  Prefix resets     : %" G_GUINT64_FORMAT "\r\n", (guint64)p->resets);
     lldp_worker_unlock();
 }
 
@@ -278,7 +277,7 @@ int lldp_show_handle_msg(dev_ipc_message_t *msg)
     if (cli_tlv_init(&parser, (const uint8_t *)msg->payload, msg->payload_len) != 0)
     {
         respond(msg, g_string_new("LLDP Error: Invalid show payload\r\n"));
-        dev_ipc_message_free(msg);
+        /* 失败时由 lldp_msg_handler 释放请求。 */
         return ERRCODE_FAIL;
     }
 
@@ -286,6 +285,7 @@ int lldp_show_handle_msg(dev_ipc_message_t *msg)
     int want_neighbors = 0;
     int want_detail = 0;
     int want_statistics = 0;
+    int want_prefixes = 0;
     cli_tlv_entry_t entry;
     while (cli_tlv_next(&parser, &entry) == 1)
     {
@@ -307,13 +307,21 @@ int lldp_show_handle_msg(dev_ipc_message_t *msg)
             {
                 want_statistics = 1;
             }
+            else if (entry.cfg_id == 5)
+            {
+                want_prefixes = 1;
+                cli_tlv_entry_free(&entry);
+                break;
+            }
         }
         cli_tlv_entry_free(&entry);
     }
-    cli_tlv_cleanup(&parser);
-
     GString *out = g_string_new("");
-    if (show_if)
+    if (want_prefixes)
+    {
+        lldp_prefix_show(out, &parser);
+    }
+    else if (show_if)
     {
         show_interface(out);
     }
@@ -334,6 +342,7 @@ int lldp_show_handle_msg(dev_ipc_message_t *msg)
         show_summary(out);
     }
 
+    cli_tlv_cleanup(&parser);
     respond(msg, out);
     dev_ipc_message_free(msg);
     return ERRCODE_SUCCESS;

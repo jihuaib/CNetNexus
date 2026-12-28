@@ -10,6 +10,10 @@
 
 #include "errcode.h"
 
+#define LLDP_PREFIX_TYPE 0u
+#define LLDP_PREFIX_IPV4 1u
+#define LLDP_PREFIX_IPV6 2u
+
 static int put_u16(uint8_t *buf, size_t cap, size_t *pos, uint16_t v)
 {
     if (!buf || !pos || *pos + 2u > cap)
@@ -192,9 +196,18 @@ void lldp_packet_clear(lldp_packet_t *pkt)
     }
 }
 
-static int parse_id_tlv(lldp_id_t *id, const uint8_t *value, uint16_t len)
+static int parse_id_tlv(lldp_id_t *id, const uint8_t *value, uint16_t len, uint8_t mac_subtype)
 {
-    if (!id || !value || len < 2u || (uint16_t)(len - 1u) > LLDP_ID_MAX_LEN)
+    if (len < 2u || len > LLDP_ID_MAX_LEN || value[0] == 0u || value[0] > 7u)
+    {
+        return ERRCODE_FAIL;
+    }
+    if (value[0] == mac_subtype && len != 7u)
+    {
+        return ERRCODE_FAIL;
+    }
+    /* 机箱和端口的网络地址子类型均紧随 MAC 地址子类型。 */
+    if (value[0] == mac_subtype + 1u && (len < 3u || (value[1] == 1u && len != 6u) || (value[1] == 2u && len != 18u)))
     {
         return ERRCODE_FAIL;
     }
@@ -215,9 +228,10 @@ static void parse_text_tlv(char *dst, size_t dst_len, const uint8_t *value, uint
     {
         n = dst_len - 1u;
     }
-    if (n > 0u && value)
+    for (size_t i = 0; i < n; ++i)
     {
-        memcpy(dst, value, n);
+        /* 描述可直接显示在终端和日志中，过滤换行及转义等控制字符。 */
+        dst[i] = value[i] < 32 || value[i] == 127 ? ' ' : (char)value[i];
     }
     dst[n] = '\0';
 }
@@ -260,6 +274,79 @@ static int parse_mgmt_addr(lldp_mgmt_addr_t *m, const uint8_t *value, uint16_t l
     return ERRCODE_SUCCESS;
 }
 
+static int is_prefix_tlv(const uint8_t *value, size_t len)
+{
+    static const uint8_t nvidia_oui[] = {0x48, 0xb0, 0x2d};
+    return len >= 4u && !memcmp(value, nvidia_oui, sizeof(nvidia_oui)) && value[3] <= LLDP_PREFIX_IPV6;
+}
+
+static const char *parse_prefix_tlv(lldp_prefix_update_t *update, const uint8_t *value, size_t len)
+{
+    if (value[3] == LLDP_PREFIX_TYPE)
+    {
+        if (len != 5u || (value[4] & 0x0fu) > 1u)
+        {
+            update->notice = "Ignored invalid NVIDIA PDU type TLV";
+            return NULL;
+        }
+        if (update->present)
+        {
+            return "Duplicate NVIDIA PDU type TLV";
+        }
+        update->present = 1u;
+        update->periodic = value[4] & 1u;
+        update->start = (value[4] & 0x80u) != 0u;
+        update->more = (value[4] & 0x40u) != 0u;
+        return NULL;
+    }
+
+    /* 跳过坏前缀会导致周期更新误删条目，必须拒收整帧。 */
+    size_t size = value[3] == LLDP_PREFIX_IPV4 ? 4u : 16u;
+    if (len != size + 7u || value[4] > size * 8u)
+    {
+        return "Invalid NVIDIA prefix TLV length or mask";
+    }
+    if (update->count >= LLDP_PREFIX_MAX_ENTRIES)
+    {
+        return "Too many NVIDIA prefix TLVs";
+    }
+    lldp_prefix_entry_t *entry = &update->entries[update->count];
+    entry->family = size == 4u ? 4u : 6u;
+    entry->length = value[4];
+    entry->withdraw = (value[6] & 0x80u) != 0u;
+    size_t bytes = (entry->length + 7u) / 8u;
+    memcpy(entry->addr, value + 7u, bytes);
+    if (entry->length % 8u)
+    {
+        entry->addr[bytes - 1u] &= (uint8_t)(0xffu << (8u - entry->length % 8u));
+    }
+    if (memcmp(entry->addr, value + 7u, size) && !update->notice)
+    {
+        update->notice = "Normalized nonzero host bits in NVIDIA prefix";
+    }
+    for (size_t i = 0u; i < update->count; ++i)
+    {
+        const lldp_prefix_entry_t *prev = &update->entries[i];
+        if (prev->withdraw != entry->withdraw && prev->family == entry->family && prev->length == entry->length &&
+            !memcmp(prev->addr, entry->addr, size))
+        {
+            return "Conflicting NVIDIA prefix W flags";
+        }
+    }
+    ++update->count;
+    return NULL;
+}
+
+/* 解析失败保留此前已识别的邻居标识，供接收端中止该端口的重组。 */
+static int invalid_packet(lldp_packet_t *out, const char *reason)
+{
+    if (out->update.present || out->update.count || out->update.notice)
+    {
+        out->update.error = reason;
+    }
+    return ERRCODE_FAIL;
+}
+
 int lldp_packet_parse(const uint8_t *buf, size_t len, lldp_packet_t *out)
 {
     if (!buf || !out)
@@ -268,48 +355,66 @@ int lldp_packet_parse(const uint8_t *buf, size_t len, lldp_packet_t *out)
     }
 
     lldp_packet_clear(out);
+    size_t limit = len > LLDPDU_MAX_LEN ? LLDPDU_MAX_LEN : len;
     size_t pos = 0u;
-    uint8_t have_chassis = 0u;
-    uint8_t have_port = 0u;
-    uint8_t have_ttl = 0u;
+    unsigned int position = 0u;
 
-    while (pos + 2u <= len)
+    while (pos + 2u <= limit)
     {
         uint16_t header = get_u16(buf + pos);
         pos += 2u;
         uint8_t type = (uint8_t)((header >> 9) & 0x7Fu);
         uint16_t vlen = (uint16_t)(header & 0x01FFu);
-        if (pos + vlen > len)
+        const uint8_t *value = buf + pos;
+        if (pos + vlen > limit)
         {
-            return ERRCODE_FAIL;
+            if (type == LLDP_TLV_ORGANIZATION && is_prefix_tlv(value, limit - pos))
+            {
+                out->update.error = "Truncated NVIDIA TLV";
+                return ERRCODE_FAIL;
+            }
+            return invalid_packet(out, "TLV exceeds LLDPDU length");
         }
 
-        const uint8_t *value = buf + pos;
+        /* 机箱、端口和 TTL 必须按序且各出现一次，禁止后续 TLV 覆写邻居身份或寿命。 */
+        ++position;
+        if ((position <= 3u && type != position) ||
+            (position > 3u && type >= LLDP_TLV_CHASSIS_ID && type <= LLDP_TLV_TTL))
+        {
+            return invalid_packet(out, "Missing, unordered or duplicate mandatory TLV");
+        }
         if (type == LLDP_TLV_END)
         {
             if (vlen != 0u)
             {
-                return ERRCODE_FAIL;
+                return invalid_packet(out, "Invalid LLDP End TLV");
+            }
+            /* 允许普通以太网填充和帧尾的四字节 FCS。 */
+            if (len > LLDPDU_MAX_LEN && len != pos + 4u)
+            {
+                return invalid_packet(out, "LLDPDU exceeds 1500 bytes");
+            }
+            if (out->update.count && !out->update.present)
+            {
+                return invalid_packet(out, "Missing valid NVIDIA PDU type TLV");
             }
             out->has_end = 1u;
-            return (have_chassis && have_port && have_ttl) ? ERRCODE_SUCCESS : ERRCODE_FAIL;
+            return ERRCODE_SUCCESS;
         }
 
         switch (type)
         {
             case LLDP_TLV_CHASSIS_ID:
-                if (parse_id_tlv(&out->chassis_id, value, vlen) != ERRCODE_SUCCESS)
+                if (parse_id_tlv(&out->chassis_id, value, vlen, LLDP_CHASSIS_SUBTYPE_MAC_ADDRESS) != ERRCODE_SUCCESS)
                 {
                     return ERRCODE_FAIL;
                 }
-                have_chassis = 1u;
                 break;
             case LLDP_TLV_PORT_ID:
-                if (parse_id_tlv(&out->port_id, value, vlen) != ERRCODE_SUCCESS)
+                if (parse_id_tlv(&out->port_id, value, vlen, LLDP_PORT_SUBTYPE_MAC_ADDRESS) != ERRCODE_SUCCESS)
                 {
                     return ERRCODE_FAIL;
                 }
-                have_port = 1u;
                 break;
             case LLDP_TLV_TTL:
                 if (vlen != 2u)
@@ -317,7 +422,6 @@ int lldp_packet_parse(const uint8_t *buf, size_t len, lldp_packet_t *out)
                     return ERRCODE_FAIL;
                 }
                 out->ttl = get_u16(value);
-                have_ttl = 1u;
                 break;
             case LLDP_TLV_PORT_DESC:
                 parse_text_tlv(out->port_desc, sizeof(out->port_desc), value, vlen);
@@ -331,7 +435,7 @@ int lldp_packet_parse(const uint8_t *buf, size_t len, lldp_packet_t *out)
             case LLDP_TLV_SYSTEM_CAP:
                 if (vlen != 4u)
                 {
-                    return ERRCODE_FAIL;
+                    return invalid_packet(out, "Invalid system capabilities TLV");
                 }
                 out->caps_supported = get_u16(value);
                 out->caps_enabled = get_u16(value + 2u);
@@ -339,7 +443,17 @@ int lldp_packet_parse(const uint8_t *buf, size_t len, lldp_packet_t *out)
             case LLDP_TLV_MGMT_ADDR:
                 if (parse_mgmt_addr(&out->mgmt_addr, value, vlen) != ERRCODE_SUCCESS)
                 {
-                    return ERRCODE_FAIL;
+                    return invalid_packet(out, "Invalid management address TLV");
+                }
+                break;
+            case LLDP_TLV_ORGANIZATION:
+                if (is_prefix_tlv(value, vlen))
+                {
+                    out->update.error = parse_prefix_tlv(&out->update, value, vlen);
+                    if (out->update.error)
+                    {
+                        return ERRCODE_FAIL;
+                    }
                 }
                 break;
             default:
@@ -349,5 +463,5 @@ int lldp_packet_parse(const uint8_t *buf, size_t len, lldp_packet_t *out)
         pos += vlen;
     }
 
-    return ERRCODE_FAIL;
+    return invalid_packet(out, "Missing LLDP End TLV");
 }

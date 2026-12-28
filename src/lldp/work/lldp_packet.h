@@ -15,6 +15,9 @@
 #define LLDP_ID_MAX_LEN 256u
 #define LLDP_TEXT_MAX_LEN 512u
 #define LLDP_MGMT_ADDR_MAX_LEN 32u
+#define LLDPDU_MAX_LEN 1500u
+/* 最短的 IPv4 前缀 TLV 占 13 字节。 */
+#define LLDP_PREFIX_MAX_ENTRIES (LLDPDU_MAX_LEN / 13u)
 
 typedef enum lldp_tlv_type
 {
@@ -27,6 +30,7 @@ typedef enum lldp_tlv_type
     LLDP_TLV_SYSTEM_DESC = 6,
     LLDP_TLV_SYSTEM_CAP = 7,
     LLDP_TLV_MGMT_ADDR = 8,
+    LLDP_TLV_ORGANIZATION = 127,
 } lldp_tlv_type_t;
 
 typedef enum lldp_chassis_subtype
@@ -70,6 +74,28 @@ typedef struct lldp_mgmt_addr
     uint8_t oid[LLDP_MGMT_ADDR_MAX_LEN];
 } lldp_mgmt_addr_t;
 
+/** NVIDIA 不可达前缀，地址按掩码归一化并保留网络字节序。 */
+typedef struct lldp_prefix_entry
+{
+    uint8_t family; /**< 4 或 6 */
+    uint8_t length;
+    uint8_t addr[16];
+    uint8_t withdraw; /**< W=1 表示恢复可达 */
+} lldp_prefix_entry_t;
+
+/** 单帧更新，按接收顺序保留重复项，重组完成后再统一生效。 */
+typedef struct lldp_prefix_update
+{
+    uint8_t present; /**< 收到有效 PDU 类型，可区分空更新与普通 LLDP */
+    uint8_t periodic;
+    uint8_t start;
+    uint8_t more;
+    size_t count;
+    lldp_prefix_entry_t entries[LLDP_PREFIX_MAX_ENTRIES];
+    const char *error;  /**< 丢弃整帧的原因，静态字符串 */
+    const char *notice; /**< 可忽略的异常，静态字符串 */
+} lldp_prefix_update_t;
+
 typedef struct lldp_packet
 {
     lldp_id_t chassis_id;
@@ -82,6 +108,7 @@ typedef struct lldp_packet
     uint16_t caps_enabled;
     lldp_mgmt_addr_t mgmt_addr;
     uint8_t has_end;
+    lldp_prefix_update_t update;
 } lldp_packet_t;
 
 typedef struct lldp_packet_build_info

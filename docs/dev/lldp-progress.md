@@ -25,7 +25,7 @@ LLDP 已从实现计划推进到可构建、可配置、可通过 raw socket 收
   - 解析 LLDPDU
   - 必选 TLV 校验
   - 有界字符串拷贝
-  - 跳过未知 TLV
+  - 解析 NVIDIA 不可达前缀扩展，跳过未知 TLV
 - Worker：
   - epoll 循环
   - timerfd
@@ -34,7 +34,8 @@ LLDP 已从实现计划推进到可构建、可配置、可通过 raw socket 收
   - 周期 TX
   - RX 解析和更新
   - TTL 0 删除
-  - 邻居老化
+  - 邻居老化和链路断开清理
+  - 不可达前缀分片重组、即时更新、周期核对和全局引用计数
   - 关闭时 best-effort 发送 TTL 0
 - 展示和统计：
   - `show lldp`
@@ -42,32 +43,17 @@ LLDP 已从实现计划推进到可构建、可配置、可通过 raw socket 收
   - `show lldp neighbors`
   - `show lldp neighbors detail`
   - `show lldp statistics`
+  - `show lldp unreachable` 按邻居查询和导出，支持 IP 覆盖查询和指定前缀长度的精确查询
+  - 最近完整更新和历史记录，跨邻居的相同前缀在明细中分别列出，在全局统计中按完整 CIDR 去重
+  - `clear lldp neighbors` 仅清空 CLI 邻居列表
 - CI 资源：
   - `scripts/ci/modules/lldp/n2-l1-g1/top.yaml`
   - `scripts/ci/modules/lldp/n2-l1-g1/lldp_basic.py`
+  - `scripts/ci/modules/lldp/n2-l1-g1/lldp_unreachable.py`
 
-## 已验证
+## 验证方法
 
-此前已在本地验证：
-
-```bash
-cmake --build build-codex -j2
-python3 -m py_compile scripts/ci/modules/lldp/n2-l1-g1/lldp_basic.py
-```
-
-## 待验证
-
-在具备权限的 Docker/GNS3 CI 环境中运行 LLDP 拓扑场景：
-
-```bash
-./scripts/dev/build-docker-image.sh --docker-image netnexus-ci:localtest
-python3 scripts/ci/module_runner.py \
-  --image netnexus-ci:localtest \
-  --modules-dir scripts/ci/modules/lldp/n2-l1-g1 \
-  --report-dir scripts/ci/reports/lldp
-```
-
-该场景要求 `netnexus-lldp` 具备 raw socket 权限。
+[LLDP 实现说明](lldp-implementation-plan.md#验证) 提供 CTest 和 Docker 拓扑测试命令。单测可以独立运行，拓扑测试需要容器具备原始套接字权限。
 
 ## 当前设计决策
 

@@ -62,6 +62,11 @@ pkg_check_modules(NETSNMP_AGENT REQUIRED netsnmp-agent)
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${GLIB_INCLUDE_DIRS})
 
+option(BUILD_TESTING "Build unit tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+endif()
+
 # Add src subdirectory
 add_subdirectory(src)
 

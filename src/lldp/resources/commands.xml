@@ -155,6 +155,43 @@
                 <element id="4" cfg-id="2" type="keyword"><name>neighbors</name><description>LLDP neighbors</description></element>
                 <element id="5" cfg-id="3" type="keyword"><name>detail</name><description>Detailed LLDP neighbor information</description></element>
                 <element id="6" cfg-id="4" type="keyword"><name>statistics</name><description>LLDP statistics</description></element>
+                <element id="7" cfg-id="5" type="keyword"><name>unreachable</name><description>NVIDIA LLDP unreachable prefixes</description></element>
+                <element id="8" type="keyword"><name>neighbor</name><description>Filter by LLDP neighbor</description></element>
+                <element id="9" cfg-id="6" type="parameter">
+                    <name>&lt;id&gt;</name>
+                    <type>uint(1-4294967295)</type>
+                    <description>Neighbor ID from show lldp neighbors</description>
+                </element>
+                <element id="10" cfg-id="7" type="keyword"><name>ipv4</name><description>IPv4 prefixes only</description></element>
+                <element id="11" cfg-id="8" type="keyword"><name>ipv6</name><description>IPv6 prefixes only</description></element>
+                <element id="12" cfg-id="9" type="parameter">
+                    <name>&lt;ipv4-address&gt;</name>
+                    <type>ipv4</type>
+                    <description>IPv4 address covered by unreachable prefixes</description>
+                </element>
+                <element id="13" cfg-id="10" type="parameter">
+                    <name>&lt;prefix-length&gt;</name>
+                    <type>uint(0-32)</type>
+                    <description>Exact IPv4 prefix length</description>
+                </element>
+                <element id="14" cfg-id="9" type="parameter">
+                    <name>&lt;ipv6-address&gt;</name>
+                    <type>ipv6</type>
+                    <description>IPv6 address covered by unreachable prefixes</description>
+                </element>
+                <element id="15" cfg-id="10" type="parameter">
+                    <name>&lt;prefix-length&gt;</name>
+                    <type>uint(0-128)</type>
+                    <description>Exact IPv6 prefix length</description>
+                </element>
+                <element id="16" cfg-id="11" type="keyword"><name>export</name><description>Print all matching CIDRs only</description></element>
+                <element id="17" cfg-id="12" type="keyword"><name>history</name><description>Recent receive and reset records</description></element>
+                <element id="18" cfg-id="13" type="parameter">
+                    <name>&lt;sequence&gt;</name>
+                    <type>uint(1-4294967295)</type>
+                    <description>Record sequence number</description>
+                </element>
+                <element id="19" cfg-id="14" type="keyword"><name>last-update</name><description>Latest complete update from an active neighbor</description></element>
             </elements>
             <commands>
                 <command><expression>1 2</expression><views>global</views></command>
@@ -162,6 +199,18 @@
                 <command><expression>1 2 4</expression><views>global</views></command>
                 <command><expression>1 2 4 5</expression><views>global</views></command>
                 <command><expression>1 2 6</expression><views>global</views></command>
+                <command><expression>1 2 7 [8 9] [10 [12 [13]] | 11 [14 [15]] | 12 [13] | 14 [15]] [16]</expression><views>global</views></command>
+                <command><expression>1 2 7 [8 9] {17 [18] | 19}</expression><views>global</views></command>
+            </commands>
+        </group>
+        <group group-id="4">
+            <elements>
+                <element id="1" type="keyword"><name>clear</name><description>Clear operational information</description></element>
+                <element id="2" type="keyword"><name>lldp</name><description>LLDP information</description></element>
+                <element id="3" type="keyword"><name>neighbors</name><description>Hide neighbor rows until the next advertisement, keeping TTL and prefixes</description></element>
+            </elements>
+            <commands>
+                <command><expression>1 2 3</expression><views>global</views></command>
             </commands>
         </group>
     </command_groups>

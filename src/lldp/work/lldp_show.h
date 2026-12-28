@@ -7,8 +7,9 @@
 #ifndef LLDP_SHOW_H
 #define LLDP_SHOW_H
 
-#include "dev.h"
+#include "cli.h"
 
+void lldp_prefix_show(GString *out, cli_tlv_parser_t *parser);
 int lldp_show_handle_msg(dev_ipc_message_t *msg);
 
 #endif /* LLDP_SHOW_H */

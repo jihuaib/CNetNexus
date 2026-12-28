@@ -34,6 +34,8 @@
 
 #define LLDP_MAX_EPOLL_EVENTS 8
 #define LLDP_MAX_FRAME_LEN 1500u
+#define LLDP_MAX_NEIGHBORS_PER_IF 256u
+#define LLDP_RX_BATCH 32u
 #define LLDP_EVT_CMD 1u
 #define LLDP_EVT_TIMER 2u
 #define LLDP_EVT_RAW 3u
@@ -99,7 +101,7 @@ static int iface_tx_enabled(const lldp_iface_state_t *iface)
 
 static int iface_rx_enabled(const lldp_iface_state_t *iface)
 {
-    return iface && iface->enabled &&
+    return iface && iface->enabled && iface->link_up && iface->ifindex != 0u &&
            (iface->admin_status == LLDP_IF_ADMIN_TX_RX || iface->admin_status == LLDP_IF_ADMIN_RX_ONLY);
 }
 
@@ -304,7 +306,7 @@ static char *neighbor_key(const char *ifname, const lldp_packet_t *pkt)
     return g_string_free(s, FALSE);
 }
 
-static void lldp_neighbor_id_text(const uint8_t *data, uint16_t data_len, char *buf, size_t len)
+void lldp_neighbor_id_text(const uint8_t *data, uint16_t data_len, char *buf, size_t len)
 {
     if (!buf || len == 0)
     {
@@ -367,58 +369,81 @@ static void lldp_neighbor_syslog(const lldp_neighbor_t *n, const char *state, co
                   port[0] ? port : "-", n->port_desc, (unsigned)n->ttl);
 }
 
-static gboolean upsert_neighbor(const char *ifname, const lldp_packet_t *pkt, uint64_t now)
+static void neighbor_free(gpointer data)
 {
-    char *key = neighbor_key(ifname, pkt);
-    if (!key)
-    {
-        return FALSE;
-    }
+    lldp_neighbor_t *n = data;
+    lldp_prefix_port_cleanup(&n->prefixes);
+    g_free(n);
+}
 
-    if (pkt->ttl == 0u)
+static void neighbor_down(lldp_neighbor_t *n, const char *reason, const lldp_rx_frame_t *frame)
+{
+    lldp_neighbor_syslog(n, "down", reason);
+    lldp_prefix_reset(&g_lldp_work_local->prefixes, n, reason, frame);
+}
+
+/* 手动清空只隐藏 CLI 邻居列表，保留 TTL、重组、前缀与 LLDP-MIB 状态。 */
+void lldp_worker_hide_neighbors(void)
+{
+    lldp_worker_lock();
+    if (g_lldp_work_local)
     {
-        gboolean removed = FALSE;
-        lldp_neighbor_t *old = g_hash_table_lookup(g_lldp_work_local->neighbors, key);
-        if (old)
+        GHashTableIter it;
+        gpointer val;
+        g_hash_table_iter_init(&it, g_lldp_work_local->neighbors);
+        while (g_hash_table_iter_next(&it, NULL, &val))
         {
-            lldp_neighbor_syslog(old, "down", "ttl-zero");
+            lldp_neighbor_t *n = val;
+            n->hidden = TRUE;
         }
-        if (g_hash_table_remove(g_lldp_work_local->neighbors, key))
+    }
+    lldp_worker_unlock();
+}
+
+static void clear_neighbors(const char *ifname, const char *reason)
+{
+    GHashTableIter it;
+    gpointer val;
+    g_hash_table_iter_init(&it, g_lldp_work_local->neighbors);
+    while (g_hash_table_iter_next(&it, NULL, &val))
+    {
+        lldp_neighbor_t *n = val;
+        if (!ifname || !strcmp(n->ifname, ifname))
         {
+            neighbor_down(n, reason, NULL);
+            g_hash_table_iter_remove(&it);
             g_lldp_work_local->stats.neighbor_deletes++;
-            removed = TRUE;
         }
-        g_free(key);
-        return removed;
     }
+}
 
-    lldp_neighbor_t *n = g_hash_table_lookup(g_lldp_work_local->neighbors, key);
+/* 邻居 TTL 优先于分片超时。收包前也做检查，防止定时器两次触发之间复活过期表项。 */
+static gboolean expire_neighbors(uint64_t now)
+{
     gboolean changed = FALSE;
-    gboolean is_new = FALSE;
-    if (!n)
+    GHashTableIter it;
+    gpointer val;
+    g_hash_table_iter_init(&it, g_lldp_work_local->neighbors);
+    while (g_hash_table_iter_next(&it, NULL, &val))
     {
-        n = g_malloc0(sizeof(*n));
-        if (!n)
+        lldp_neighbor_t *n = val;
+        if (n->expire_msec <= now)
         {
-            g_free(key);
-            return FALSE;
+            neighbor_down(n, "expired", NULL);
+            g_lldp_work_local->stats.neighbor_expires++;
+            g_hash_table_iter_remove(&it);
+            changed = TRUE;
         }
-        g_hash_table_insert(g_lldp_work_local->neighbors, key, n);
-        key = NULL;
-        changed = TRUE;
-        is_new = TRUE;
+        else
+        {
+            lldp_prefix_expire(&g_lldp_work_local->prefixes, n, now);
+        }
     }
-    else if (n->chassis_subtype != pkt->chassis_id.subtype || n->chassis_len != pkt->chassis_id.len ||
-             memcmp(n->chassis_id, pkt->chassis_id.data, pkt->chassis_id.len) != 0 ||
-             n->port_subtype != pkt->port_id.subtype || n->port_len != pkt->port_id.len ||
-             memcmp(n->port_id, pkt->port_id.data, pkt->port_id.len) != 0 ||
-             g_strcmp0(n->system_name, pkt->system_name) != 0 || g_strcmp0(n->port_desc, pkt->port_desc) != 0 ||
-             g_strcmp0(n->system_desc, pkt->system_desc) != 0 || n->caps_supported != pkt->caps_supported ||
-             n->caps_enabled != pkt->caps_enabled)
-    {
-        changed = TRUE;
-    }
+    return changed;
+}
 
+static void init_neighbor(lldp_neighbor_t *n, const char *ifname, const lldp_packet_t *pkt)
+{
     g_strlcpy(n->ifname, ifname, sizeof(n->ifname));
     n->chassis_subtype = pkt->chassis_id.subtype;
     n->chassis_len = pkt->chassis_id.len;
@@ -426,6 +451,91 @@ static gboolean upsert_neighbor(const char *ifname, const lldp_packet_t *pkt, ui
     n->port_subtype = pkt->port_id.subtype;
     n->port_len = pkt->port_id.len;
     memcpy(n->port_id, pkt->port_id.data, pkt->port_id.len);
+
+    /* 离线记录仍在时，重新发现相同的远端端口可继续用原编号查询。 */
+    for (GList *it = g_lldp_work_local->prefixes.history.head; it; it = it->next)
+    {
+        const lldp_prefix_record_t *r = it->data;
+        if (r->neighbor_id && !strcmp(ifname, r->ifname) && n->chassis_subtype == r->chassis_id.subtype &&
+            n->chassis_len == r->chassis_id.len && !memcmp(n->chassis_id, r->chassis_id.data, n->chassis_len) &&
+            n->port_subtype == r->port_id.subtype && n->port_len == r->port_id.len &&
+            !memcmp(n->port_id, r->port_id.data, n->port_len))
+        {
+            n->id = r->neighbor_id;
+            return;
+        }
+    }
+    if (++g_lldp_work_local->next_neighbor_id == 0)
+    {
+        ++g_lldp_work_local->next_neighbor_id;
+    }
+    n->id = g_lldp_work_local->next_neighbor_id;
+}
+
+static void make_neighbor_room(const char *ifname)
+{
+    if (g_hash_table_size(g_lldp_work_local->neighbors) < LLDP_MAX_NEIGHBORS_PER_IF)
+    {
+        return;
+    }
+    GHashTableIter it;
+    gpointer key, val, oldest_key = NULL;
+    lldp_neighbor_t *oldest = NULL;
+    unsigned count = 0;
+    g_hash_table_iter_init(&it, g_lldp_work_local->neighbors);
+    while (g_hash_table_iter_next(&it, &key, &val))
+    {
+        lldp_neighbor_t *n = val;
+        if (strcmp(n->ifname, ifname))
+        {
+            continue;
+        }
+        count++;
+        if (!oldest || n->last_seen_msec < oldest->last_seen_msec)
+        {
+            oldest = n;
+            oldest_key = key;
+        }
+    }
+    if (count >= LLDP_MAX_NEIGHBORS_PER_IF)
+    {
+        neighbor_down(oldest, "neighbor-limit", NULL);
+        g_hash_table_remove(g_lldp_work_local->neighbors, oldest_key);
+        g_lldp_work_local->stats.neighbor_deletes++;
+    }
+}
+
+static gboolean upsert_neighbor(const lldp_iface_state_t *iface, const lldp_packet_t *pkt, uint64_t now,
+                                const lldp_rx_frame_t *frame)
+{
+    g_autofree char *key = neighbor_key(iface->ifname, pkt);
+    lldp_neighbor_t *n = g_hash_table_lookup(g_lldp_work_local->neighbors, key);
+    if (pkt->ttl == 0u)
+    {
+        if (!n)
+        {
+            return FALSE;
+        }
+        neighbor_down(n, "ttl-zero", frame);
+        g_hash_table_remove(g_lldp_work_local->neighbors, key);
+        g_lldp_work_local->stats.neighbor_deletes++;
+        return TRUE;
+    }
+
+    gboolean is_new = !n;
+    if (is_new)
+    {
+        make_neighbor_room(iface->ifname);
+        n = g_new0(lldp_neighbor_t, 1);
+        init_neighbor(n, iface->ifname, pkt);
+        g_hash_table_insert(g_lldp_work_local->neighbors, g_steal_pointer(&key), n);
+    }
+    gboolean changed = is_new || g_strcmp0(n->system_name, pkt->system_name) != 0 ||
+                       g_strcmp0(n->port_desc, pkt->port_desc) != 0 ||
+                       g_strcmp0(n->system_desc, pkt->system_desc) != 0 || n->caps_supported != pkt->caps_supported ||
+                       n->caps_enabled != pkt->caps_enabled;
+    memcpy(n->source_mac, frame->data + ETH_ALEN, ETH_ALEN);
+    n->hidden = FALSE;
     n->ttl = pkt->ttl;
     n->last_seen_msec = now;
     n->expire_msec = now + ((uint64_t)pkt->ttl * 1000u);
@@ -439,8 +549,123 @@ static gboolean upsert_neighbor(const char *ifname, const lldp_packet_t *pkt, ui
     {
         lldp_neighbor_syslog(n, "up", "learned");
     }
-    g_free(key);
+    uint32_t timeout = iface_tx_enabled(iface) ? effective_tx_interval(iface) : LLDP_DEFAULT_TX_INTERVAL_SEC;
+    lldp_prefix_receive(&g_lldp_work_local->prefixes, n, &pkt->update, now, timeout, frame);
     return changed;
+}
+
+static void invalid_frame(const char *ifname, const lldp_packet_t *pkt, const lldp_rx_frame_t *frame)
+{
+    lldp_prefix_state_t *state = &g_lldp_work_local->prefixes;
+    if (pkt->port_id.len && pkt->chassis_id.len)
+    {
+        g_autofree char *key = neighbor_key(ifname, pkt);
+        lldp_neighbor_t *n = g_hash_table_lookup(g_lldp_work_local->neighbors, key);
+        lldp_neighbor_t unknown = {0};
+        if (!n && pkt->update.error)
+        {
+            /* 首次出现的坏帧只记历史，不创建邻居，也不刷新有效邻居的 TTL。 */
+            init_neighbor(&unknown, ifname, pkt);
+            n = &unknown;
+        }
+        if (n)
+        {
+            lldp_prefix_invalid(state, n, &pkt->update, frame);
+        }
+        return;
+    }
+
+    /* 无法识别端口的残帧可能是任一在途更新的一部分，只终止本链路上的重组。 */
+    GHashTableIter it;
+    gpointer val;
+    g_hash_table_iter_init(&it, g_lldp_work_local->neighbors);
+    while (g_hash_table_iter_next(&it, NULL, &val))
+    {
+        lldp_neighbor_t *n = val;
+        if (n->prefixes.pending_frames && !strcmp(n->ifname, ifname))
+        {
+            lldp_prefix_invalid(state, n, &pkt->update, frame);
+        }
+    }
+}
+
+/* 支持三种 LLDP 组播目的地址，以及最多两层 VLAN 标签。 */
+static size_t lldp_payload_offset(const uint8_t *frame, size_t len)
+{
+    if (len < ETH_HLEN || memcmp(frame, g_lldp_dst_mac, 5) || (frame[5] != 0x0e && frame[5] != 3 && frame[5] != 0) ||
+        (frame[6] & 1) || !memcmp(frame + ETH_ALEN, (uint8_t[ETH_ALEN]){0}, ETH_ALEN))
+    {
+        return 0;
+    }
+    size_t offset = ETH_HLEN;
+    uint16_t type = (frame[12] << 8) | frame[13];
+    while (type == ETH_P_8021Q || type == ETH_P_8021AD || type == 0x9100)
+    {
+        if (offset >= ETH_HLEN + 8u || offset + 4u > len)
+        {
+            return 0;
+        }
+        type = (frame[offset + 2] << 8) | frame[offset + 3];
+        offset += 4;
+    }
+    return type == LLDP_ETHERTYPE ? offset : 0;
+}
+
+/* 用内核收包时间而非出队时间计算 TTL 和分片期限。定时器可用 MSG_PEEK 检查尚未处理的首帧。 */
+static ssize_t receive_frame(lldp_rx_frame_t *frame, struct sockaddr_ll *sll, int flags)
+{
+    union
+    {
+        struct cmsghdr align;
+        uint8_t bytes[CMSG_SPACE(sizeof(struct timespec)) + CMSG_SPACE(sizeof(struct tpacket_auxdata))];
+    } control;
+    struct iovec iov = {.iov_base = frame->data, .iov_len = sizeof(frame->data)};
+    struct msghdr msg = {.msg_name = sll,
+                         .msg_namelen = sizeof(*sll),
+                         .msg_iov = &iov,
+                         .msg_iovlen = 1,
+                         .msg_control = control.bytes,
+                         .msg_controllen = sizeof(control.bytes)};
+    ssize_t n = recvmsg(g_lldp_work_local->raw_fd, &msg, flags);
+    if (n < 0)
+    {
+        return n;
+    }
+    frame->len = (size_t)n;
+    frame->timestamp = 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
+    {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
+            c->cmsg_len >= CMSG_LEN(sizeof(struct timespec)))
+        {
+            struct timespec ts;
+            memcpy(&ts, CMSG_DATA(c), sizeof(ts));
+            frame->timestamp = ts.tv_sec * G_USEC_PER_SEC + ts.tv_nsec / 1000;
+        }
+        else if (c->cmsg_level == SOL_PACKET && c->cmsg_type == PACKET_AUXDATA &&
+                 c->cmsg_len >= CMSG_LEN(sizeof(struct tpacket_auxdata)))
+        {
+            /* 还原内核卸载掉的最外层 VLAN，以便核对标签层数并保留原始帧。 */
+            struct tpacket_auxdata aux;
+            memcpy(&aux, CMSG_DATA(c), sizeof(aux));
+            if ((aux.tp_status & TP_STATUS_VLAN_VALID) && n >= ETH_HLEN && frame->len + 4 <= sizeof(frame->data))
+            {
+                uint16_t tpid = (aux.tp_status & TP_STATUS_VLAN_TPID_VALID) ? aux.tp_vlan_tpid : ETH_P_8021Q;
+                uint16_t tag[] = {htons(tpid), htons(aux.tp_vlan_tci)};
+                memmove(frame->data + 16, frame->data + 12, frame->len - 12);
+                memcpy(frame->data + 12, tag, sizeof(tag));
+                frame->len += sizeof(tag);
+            }
+        }
+    }
+    return (ssize_t)frame->len;
+}
+
+static uint64_t frame_time_msec(const lldp_rx_frame_t *frame)
+{
+    gint64 mono = g_get_monotonic_time();
+    gint64 delay = frame->timestamp ? (g_get_real_time() - frame->timestamp) : 0;
+    return (uint64_t)(delay < 0 || delay > mono ? mono : mono - delay) / 1000;
 }
 
 static void handle_raw_event(void)
@@ -450,13 +675,11 @@ static void handle_raw_event(void)
         return;
     }
 
-    for (;;)
+    for (unsigned batch = 0; batch < LLDP_RX_BATCH; batch++)
     {
-        uint8_t frame[LLDP_MAX_FRAME_LEN];
+        lldp_rx_frame_t frame;
         struct sockaddr_ll sll;
-        socklen_t sll_len = sizeof(sll);
-        ssize_t n = recvfrom(g_lldp_work_local->raw_fd, frame, sizeof(frame), 0, (struct sockaddr *)&sll, &sll_len);
-        if (n < 0)
+        if (receive_frame(&frame, &sll, 0) < 0)
         {
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
@@ -465,28 +688,26 @@ static void handle_raw_event(void)
             LOG_WARN("LLDP: raw recv failed: %s", strerror(errno));
             break;
         }
-        if ((size_t)n < ETH_HLEN || sll.sll_pkttype == PACKET_OUTGOING)
+        if (sll.sll_pkttype == PACKET_OUTGOING)
         {
             continue;
         }
 
-        uint16_t ethertype = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
-        if (ethertype != LLDP_ETHERTYPE)
+        size_t offset = lldp_payload_offset(frame.data, frame.len);
+        if (!offset)
         {
             continue;
         }
 
+        lldp_worker_lock();
         const char *ifname = if_api_cache_get_logical_name((uint32_t)sll.sll_ifindex);
         if (!ifname || !ifname[0])
         {
-            lldp_worker_lock();
             g_lldp_work_local->stats.rx_drops++;
             lldp_worker_unlock();
             continue;
         }
 
-        lldp_worker_lock();
-        gboolean snmp_refresh = FALSE;
         g_lldp_work_local->stats.rx_frames++;
         lldp_iface_state_t *iface = g_hash_table_lookup(g_lldp_work_local->interfaces, ifname);
         if (!iface)
@@ -501,14 +722,17 @@ static void handle_raw_event(void)
             continue;
         }
 
+        uint64_t now = frame_time_msec(&frame);
+        gboolean snmp_refresh = expire_neighbors(now);
         lldp_packet_t pkt;
-        if (lldp_packet_parse(frame + ETH_HLEN, (size_t)n - ETH_HLEN, &pkt) == ERRCODE_SUCCESS)
+        if (lldp_packet_parse(frame.data + offset, frame.len - offset, &pkt) == ERRCODE_SUCCESS)
         {
-            snmp_refresh = upsert_neighbor(ifname, &pkt, lldp_now_msec());
+            snmp_refresh |= upsert_neighbor(iface, &pkt, now, &frame);
         }
         else
         {
             g_lldp_work_local->stats.rx_parse_errors++;
+            invalid_frame(ifname, &pkt, &frame);
         }
         lldp_worker_unlock();
         if (snmp_refresh)
@@ -516,27 +740,6 @@ static void handle_raw_event(void)
             lldp_snmp_report_refresh();
         }
     }
-}
-
-static gboolean expire_neighbors(uint64_t now)
-{
-    gboolean changed = FALSE;
-    GHashTableIter it;
-    gpointer key = NULL;
-    gpointer val = NULL;
-    g_hash_table_iter_init(&it, g_lldp_work_local->neighbors);
-    while (g_hash_table_iter_next(&it, &key, &val))
-    {
-        lldp_neighbor_t *n = (lldp_neighbor_t *)val;
-        if (n && n->expire_msec <= now)
-        {
-            lldp_neighbor_syslog(n, "down", "expired");
-            g_lldp_work_local->stats.neighbor_expires++;
-            g_hash_table_iter_remove(&it);
-            changed = TRUE;
-        }
-    }
-    return changed;
 }
 
 static void tick(void)
@@ -548,9 +751,13 @@ static void tick(void)
     }
 
     uint64_t now = lldp_now_msec();
+    /* 若定时器与收包同时就绪，不能越过仍在队列里的保活帧或尾片提前老化。 */
+    lldp_rx_frame_t queued;
+    struct sockaddr_ll sll;
+    uint64_t expire_at = receive_frame(&queued, &sll, MSG_PEEK) >= 0 ? frame_time_msec(&queued) : now;
     lldp_worker_lock();
     if_api_cache_foreach(ensure_default_iface_cb, NULL);
-    gboolean snmp_refresh = expire_neighbors(now);
+    gboolean snmp_refresh = expire_neighbors(expire_at);
     if (g_lldp_work_local->proto.admin_up && g_lldp_work_local->interfaces)
     {
         GHashTableIter it;
@@ -671,7 +878,8 @@ int lldp_worker_prepare(void)
     g_lldp_work_local->timer_fd = -1;
     g_lldp_work_local->raw_fd = -1;
     g_lldp_work_local->interfaces = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, iface_free);
-    g_lldp_work_local->neighbors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_lldp_work_local->neighbors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, neighbor_free);
+    lldp_prefix_init(&g_lldp_work_local->prefixes);
     if (!g_lldp_work_local->interfaces || !g_lldp_work_local->neighbors)
     {
         lldp_worker_shutdown();
@@ -690,6 +898,16 @@ int lldp_worker_prepare(void)
         LOG_WARN("LLDP: failed to initialize worker fds: %s", strerror(errno));
         lldp_worker_shutdown();
         return ERRCODE_FAIL;
+    }
+
+    int enable = 1;
+    if (setsockopt(g_lldp_work_local->raw_fd, SOL_SOCKET, SO_TIMESTAMPNS, &enable, sizeof(enable)) < 0)
+    {
+        LOG_WARN("LLDP: no receive timestamp, using local clock: %s", strerror(errno));
+    }
+    if (setsockopt(g_lldp_work_local->raw_fd, SOL_PACKET, PACKET_AUXDATA, &enable, sizeof(enable)) < 0)
+    {
+        LOG_WARN("LLDP: no VLAN metadata: %s", strerror(errno));
     }
 
     struct itimerspec its;
@@ -780,6 +998,7 @@ void lldp_worker_shutdown(void)
         g_hash_table_destroy(g_lldp_work_local->neighbors);
         g_lldp_work_local->neighbors = NULL;
     }
+    lldp_prefix_cleanup(&g_lldp_work_local->prefixes);
     if_api_cache_cleanup();
     pthread_mutex_destroy(&g_lldp_work_local->lock);
     g_free(g_lldp_work_local);
@@ -799,6 +1018,10 @@ int lldp_worker_dispatch_apply(lldp_apply_cmd_t *apply)
     {
         case LLDP_APPLY_OP_PROTO_SET:
             g_lldp_work_local->proto = apply->u.proto;
+            if (!apply->u.proto.admin_up)
+            {
+                clear_neighbors(NULL, "admin-down");
+            }
             break;
 
         case LLDP_APPLY_OP_IF_SET:
@@ -833,6 +1056,10 @@ int lldp_worker_dispatch_apply(lldp_apply_cmd_t *apply)
             {
                 iface->ifindex = if_entry->ifindex;
                 iface->link_up = if_entry->link_up ? 1u : 0u;
+            }
+            if (!iface_rx_enabled(iface))
+            {
+                clear_neighbors(ifname, "receive-disabled");
             }
             break;
         }
@@ -894,17 +1121,26 @@ int lldp_worker_post_if_event(dev_ipc_message_t *msg)
         return ERRCODE_FAIL;
     }
 
+    gboolean refresh = FALSE;
+    lldp_worker_lock();
     if_api_cache_on_event(msg);
     if (msg->payload && msg->payload_len >= sizeof(if_event_msg_t))
     {
         const if_event_msg_t *e = (const if_event_msg_t *)msg->payload;
         if (e->event == IF_EVENT_LINK_UP || e->event == IF_EVENT_LINK_DOWN)
         {
-            lldp_worker_lock();
             refresh_iface_from_event(e);
-            lldp_worker_unlock();
-            lldp_snmp_report_refresh();
+            if (!e->link_up)
+            {
+                clear_neighbors(e->logical_name, "link-down");
+            }
+            refresh = TRUE;
         }
+    }
+    lldp_worker_unlock();
+    if (refresh)
+    {
+        lldp_snmp_report_refresh();
     }
     dev_ipc_message_free(msg);
     return ERRCODE_SUCCESS;
@@ -912,9 +1148,9 @@ int lldp_worker_post_if_event(dev_ipc_message_t *msg)
 
 int lldp_worker_post_if_down(void)
 {
+    lldp_worker_lock();
     if_api_cache_cleanup();
     if_api_cache_init();
-    lldp_worker_lock();
     if (g_lldp_work_local && g_lldp_work_local->interfaces)
     {
         GHashTableIter it;
@@ -931,15 +1167,7 @@ int lldp_worker_post_if_down(void)
     }
     if (g_lldp_work_local && g_lldp_work_local->neighbors)
     {
-        GHashTableIter it;
-        gpointer key = NULL;
-        gpointer val = NULL;
-        g_hash_table_iter_init(&it, g_lldp_work_local->neighbors);
-        while (g_hash_table_iter_next(&it, &key, &val))
-        {
-            lldp_neighbor_syslog((const lldp_neighbor_t *)val, "down", "if-down");
-        }
-        g_hash_table_remove_all(g_lldp_work_local->neighbors);
+        clear_neighbors(NULL, "if-down");
     }
     lldp_worker_unlock();
     lldp_snmp_report_refresh();

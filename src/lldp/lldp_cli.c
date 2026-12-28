@@ -395,6 +395,11 @@ int lldp_cli_handle_config_msg(dev_ipc_message_t *msg)
         case LLDP_CLI_GROUP_ID_IF_VIEW:
             rc = handle_if_view_cmd(msg, &parser);
             break;
+        case LLDP_CLI_GROUP_ID_CLEAR_NEIGHBORS:
+            lldp_worker_hide_neighbors();
+            send_resp(msg, "LLDP neighbor list cleared. TTLs and unreachable prefixes retained.\r\n");
+            rc = ERRCODE_SUCCESS;
+            break;
         default:
             send_resp(msg, "LLDP Error: Unknown command group\r\n");
             rc = ERRCODE_FAIL;
