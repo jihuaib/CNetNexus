@@ -9,29 +9,24 @@ on:
 jobs:
   clang-format:
     name: Check Code Formatting
-    runs-on: ubuntu-latest
-    
+    # Match the Ubuntu 24.04 development image. Newer formatters align trailing comments differently.
+    runs-on: ubuntu-24.04
+
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Install clang-format
       run: |
         sudo apt-get update
-        sudo apt-get install -y clang-format
-    
+        sudo apt-get install -y clang-format-18
+        clang-format-18 --version
+
     - name: Check code formatting
       run: |
-        FAILED=0
-        while IFS= read -r file; do
-          if ! clang-format --dry-run --Werror "$file" 2>/dev/null; then
-            echo "❌ Format issues in: $file"
-            FAILED=1
-          fi
-        done < <(find src include -name '*.c' -o -name '*.h')
-        
-        if [ $FAILED -eq 1 ]; then
-          echo ""
-          echo "Code formatting issues found. Please run: ./scripts/format-code.sh"
+        set -o pipefail
+        if ! find src include -type f \( -name '*.c' -o -name '*.h' \) -print0 |
+          xargs -0 clang-format-18 --dry-run --Werror; then
+          echo "Run ./scripts/dev/format-code.sh with clang-format 18 to fix formatting."
           exit 1
         fi
 
