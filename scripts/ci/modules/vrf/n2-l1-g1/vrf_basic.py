@@ -10,6 +10,7 @@ VRF 配置面 + OS 下刷 全链路验证。
   5) show vrf | show vrf name <name> 详情含 RD/RT/OS State
   6) show vrf os 与内核 ip link show type vrf 一致
   7) reboot 后 DB 恢复，配置与 OS 设备同步重新生效
+  8) 纯数字 VRF 名称保留前导零，地址族配置互相独立
 """
 
 from __future__ import annotations
@@ -114,6 +115,8 @@ def _cleanup(rt: TopologyRuntime) -> None:
             "config",
             f"no vrf {VRF_NAME}",
             f"no vrf {VRF_NAME2}",
+            "no vrf 1",
+            "no vrf 001",
             "end",
         ],
     )
@@ -405,3 +408,11 @@ def _run_inner(rt: TopologyRuntime) -> None:
     assert "does not exist" in out or "Cannot find" in out or "Device \"public\"" not in out, (
         f"public vrf shouldn't have OS device:\n{out}"
     )
+
+    step("Keep numeric VRF names distinct when entering address-family views")
+    for name, afi, rd in (("1", "ipv4", "65000:701"), ("001", "ipv6", "65000:702")):
+        run_cmds(rt, "r1", ["config", f"vrf {name}", f"af {afi}", f"route-distinguisher {rd}", "end"])
+
+    for name, rd, other_rd in (("1", "65000:701", "65000:702"), ("001", "65000:702", "65000:701")):
+        out = rt.exec_cmd("r1", f"show vrf name {name}")
+        assert rd in out and other_rd not in out, f"unexpected RD for VRF {name}:\n{out}"

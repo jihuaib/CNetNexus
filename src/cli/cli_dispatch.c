@@ -325,7 +325,7 @@ static void format_prompt_with_ctx(const char *tmpl, const uint8_t *ctx, uint32_
  * @brief 合并父视图上下文 + 新增条目，生成新层完整上下文 TLV
  *
  * 格式: [num:u16][cfg_id:u32][type:u8][len:u16][value...]...
- * 仅支持整数型值（DB_TYPE_INTEGER, 8 字节 i64）。
+ * 上下文值按命令参数类型编码为 u32 或字符串，固定值为 u32。
  *
  * @param session    当前会话（从中读取父层上下文）
  * @param result     命令匹配结果（用于 from_param 取值）
@@ -367,74 +367,38 @@ static void cli_context_build_merged(cli_session_t *session, cli_match_result_t 
     for (uint32_t i = 0; i < num_new; i++)
     {
         const cli_ctx_out_entry_t *e = &new_entries[i];
-        uint32_t ctx_id_be = htonl(e->ctx_id);
-
+        const cli_match_element_t *param = NULL;
         if (e->from_param != 0xFFFFFFFFU)
         {
-            /* 从命令匹配参数中按 cfg_id 取值 */
-            const char *param_val = NULL;
             for (uint32_t j = 0; j < result->num_elements; j++)
             {
                 if (result->elements[j].cfg_id == e->from_param && result->elements[j].value)
                 {
-                    param_val = result->elements[j].value;
+                    param = &result->elements[j];
                     break;
                 }
             }
+        }
 
-            if (param_val)
-            {
-                char *endptr;
-                unsigned long ival = strtoul(param_val, &endptr, 10);
-                if (*endptr == '\0')
-                {
-                    /* 纯整数：存为 4 字节 u32 */
-                    g_byte_array_append(buf, (const uint8_t *)&ctx_id_be, 4);
-                    uint8_t type = CLI_TLV_TYPE_CTX;
-                    g_byte_array_append(buf, &type, 1);
-                    uint16_t len_be = htons(4);
-                    g_byte_array_append(buf, (const uint8_t *)&len_be, 2);
-                    uint32_t val_be = htonl((uint32_t)ival);
-                    g_byte_array_append(buf, (const uint8_t *)&val_be, 4);
-                }
-                else
-                {
-                    /* 字符串：存为变长 CLI_TLV_TYPE_CTX_STR */
-                    uint16_t slen = (uint16_t)strlen(param_val);
-                    g_byte_array_append(buf, (const uint8_t *)&ctx_id_be, 4);
-                    uint8_t type = CLI_TLV_TYPE_CTX_STR;
-                    g_byte_array_append(buf, &type, 1);
-                    uint16_t len_be = htons(slen);
-                    g_byte_array_append(buf, (const uint8_t *)&len_be, 2);
-                    if (slen > 0)
-                    {
-                        g_byte_array_append(buf, (const uint8_t *)param_val, slen);
-                    }
-                }
-            }
-            else
-            {
-                /* 参数未找到，用固定值回退 */
-                g_byte_array_append(buf, (const uint8_t *)&ctx_id_be, 4);
-                uint8_t type = CLI_TLV_TYPE_CTX;
-                g_byte_array_append(buf, &type, 1);
-                uint16_t len_be = htons(4);
-                g_byte_array_append(buf, (const uint8_t *)&len_be, 2);
-                uint32_t val_be = htonl(e->fixed_value);
-                g_byte_array_append(buf, (const uint8_t *)&val_be, 4);
-            }
-        }
-        else
+        if (!param)
         {
-            /* 固定值：存为 4 字节 u32 */
-            g_byte_array_append(buf, (const uint8_t *)&ctx_id_be, 4);
-            uint8_t type = CLI_TLV_TYPE_CTX;
-            g_byte_array_append(buf, &type, 1);
-            uint16_t len_be = htons(4);
-            g_byte_array_append(buf, (const uint8_t *)&len_be, 2);
-            uint32_t val_be = htonl(e->fixed_value);
-            g_byte_array_append(buf, (const uint8_t *)&val_be, 4);
+            append_ctx_u32_tlv(buf, e->ctx_id, e->fixed_value);
+            continue;
         }
+
+        /* 与命令参数编码一致，纯数字名称（如 VRF 001）也必须保留原文。 */
+        const cli_param_type_t *type = param->param_type;
+        if (type && (type->type == PARAM_TYPE_UINT || type->type == PARAM_TYPE_INT))
+        {
+            append_ctx_u32_tlv(buf, e->ctx_id, (uint32_t)strtoul(param->value, NULL, 10));
+            continue;
+        }
+
+        uint16_t len = (uint16_t)strlen(param->value);
+        tlv_write_u32(buf, e->ctx_id);
+        tlv_write_u8(buf, CLI_TLV_TYPE_CTX_STR);
+        tlv_write_u16(buf, len);
+        g_byte_array_append(buf, (const uint8_t *)param->value, len);
     }
 
     *out_len = buf->len;
