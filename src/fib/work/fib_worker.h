@@ -42,6 +42,7 @@ extern fib_work_local_t *g_fib_work_local;
 
 int fib_worker_prepare(void);
 int fib_worker_launch(void);
+/** prepare 成功后即可投递。成功时 worker 接管消息，失败时调用方仍负责释放。 */
 int fib_worker_post(fib_worker_cmd_type_t type, dev_ipc_message_t *msg);
 /** 向带 request_id 的 FIB 请求返回 ACK；request_id=0 时无操作。 */
 void fib_worker_send_ack(const dev_ipc_message_t *req, int32_t result);

@@ -21,6 +21,10 @@ fib_work_local_t *g_fib_work_local = NULL;
 
 static char g_fib_cmd_tag;
 
+/* IPC 线程的生命周期长于 worker，投递锁不能随 worker 一起销毁。 */
+static GMutex g_fib_post_lock;
+static gboolean g_fib_accepting;
+
 typedef struct fib_worker_cmd
 {
     fib_worker_cmd_type_t type;
@@ -80,18 +84,6 @@ static void fib_worker_send_route_result(const dev_ipc_message_t *req, const fib
     dev_ipc_message_free(msg);
 }
 
-static fib_worker_cmd_t *fib_worker_cmd_create(fib_worker_cmd_type_t type, dev_ipc_message_t *msg)
-{
-    fib_worker_cmd_t *cmd = g_malloc0(sizeof(*cmd));
-    if (!cmd)
-    {
-        return NULL;
-    }
-    cmd->type = type;
-    cmd->msg = msg;
-    return cmd;
-}
-
 static void fib_worker_cmd_destroy(fib_worker_cmd_t *cmd)
 {
     if (!cmd)
@@ -122,16 +114,14 @@ static void fib_signal_cmd_event(void)
     }
 }
 
-static int fib_worker_cmd_enqueue(fib_worker_cmd_t *cmd)
+/* 仅供持有投递锁的生产者或已停止接收新消息的关停线程调用。 */
+static void fib_worker_cmd_enqueue(fib_worker_cmd_type_t type, dev_ipc_message_t *msg)
 {
-    if (!cmd || !g_fib_work_local || !g_fib_work_local->cmd_queue || g_fib_work_local->cmd_eventfd < 0)
-    {
-        return ERRCODE_FAIL;
-    }
-
+    fib_worker_cmd_t *cmd = g_new0(fib_worker_cmd_t, 1);
+    cmd->type = type;
+    cmd->msg = msg;
     g_async_queue_push(g_fib_work_local->cmd_queue, cmd);
     fib_signal_cmd_event();
-    return ERRCODE_SUCCESS;
 }
 
 static int fib_worker_prepare_os(void)
@@ -782,6 +772,10 @@ int fib_worker_prepare(void)
         return ERRCODE_FAIL;
     }
 
+    /* IPC listener 启动后就可能收到路由，不能等到 launch 才允许入队。 */
+    g_mutex_lock(&g_fib_post_lock);
+    g_fib_accepting = TRUE;
+    g_mutex_unlock(&g_fib_post_lock);
     return ERRCODE_SUCCESS;
 }
 
@@ -807,17 +801,15 @@ int fib_worker_launch(void)
 
 int fib_worker_post(fib_worker_cmd_type_t type, dev_ipc_message_t *msg)
 {
-    fib_worker_cmd_t *cmd = fib_worker_cmd_create(type, msg);
-    if (!cmd)
+    g_mutex_lock(&g_fib_post_lock);
+    if (!g_fib_accepting)
     {
+        g_mutex_unlock(&g_fib_post_lock);
+        /* 失败时消息仍由调用方负责应答和释放。 */
         return ERRCODE_FAIL;
     }
-    if (fib_worker_cmd_enqueue(cmd) != ERRCODE_SUCCESS)
-    {
-        cmd->msg = NULL;
-        fib_worker_cmd_destroy(cmd);
-        return ERRCODE_FAIL;
-    }
+    fib_worker_cmd_enqueue(type, msg);
+    g_mutex_unlock(&g_fib_post_lock);
     return ERRCODE_SUCCESS;
 }
 
@@ -828,9 +820,14 @@ void fib_worker_shutdown(void)
         return;
     }
 
+    /* 等待在途入队和 eventfd 唤醒完成，保证停止命令之后不再有新消息。 */
+    g_mutex_lock(&g_fib_post_lock);
+    g_fib_accepting = FALSE;
+    g_mutex_unlock(&g_fib_post_lock);
+
     if (g_fib_work_local->running)
     {
-        (void)fib_worker_post(FIB_WORKER_CMD_SHUTDOWN, NULL);
+        fib_worker_cmd_enqueue(FIB_WORKER_CMD_SHUTDOWN, NULL);
         pthread_join(g_fib_work_local->thread, NULL);
         g_fib_work_local->running = 0;
     }

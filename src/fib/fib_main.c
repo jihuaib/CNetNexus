@@ -79,7 +79,7 @@ static int fib_init_local(void)
     if (fib_worker_launch() != ERRCODE_SUCCESS)
     {
         LOG_ERROR("FIB: worker start failed");
-        fib_worker_shutdown();
+        fib_module_cleanup();
         return -1;
     }
 
@@ -113,7 +113,7 @@ static void post_or_free(fib_worker_cmd_type_t type, dev_ipc_message_t *msg)
 {
     if (fib_worker_post(type, msg) != ERRCODE_SUCCESS)
     {
-        LOG_WARN("FIB: failed to post worker command %d", (int)type);
+        LOG_DEBUG("FIB: worker stopped accepting commands, rejected type=%d", (int)type);
         switch (type)
         {
             case FIB_WORKER_CMD_ROUTE_UPSERT:
@@ -264,15 +264,7 @@ void fib_module_cleanup(void)
     if (ctx)
     {
         dev_ipc_pre_exit_notify(ctx, 3000);
-    }
-
-    if (g_fib_local)
-    {
-        g_fib_local->dev_ipc_ctx = NULL;
-    }
-
-    if (ctx)
-    {
+        /* destroy 会等待 IPC 线程退出，期间晚到的请求仍可能需要回复失败。 */
         dev_ipc_destroy(ctx);
     }
     g_free(g_fib_local);

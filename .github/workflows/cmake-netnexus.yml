@@ -33,7 +33,11 @@ jobs:
         fi
         cmake -B ${{github.workspace}}/build \
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+          -DBUILD_TESTING=ON \
           -DENABLE_ASAN=${enable_asan}
 
     - name: Build
       run: cmake --build ${{github.workspace}}/build --config ${{ matrix.build_type }}
+
+    - name: Run unit tests
+      run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --no-tests=error

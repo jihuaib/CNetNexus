@@ -31,3 +31,13 @@ add_custom_command(TARGET netnexus-fib POST_BUILD
 install(TARGETS netnexus-fib RUNTIME DESTINATION bin)
 
 add_subdirectory(lib)
+
+if(BUILD_TESTING)
+    add_executable(fib_shutdown_test ${CMAKE_SOURCE_DIR}/scripts/tests/fib_shutdown_test.c ${FIB_SOURCES})
+    target_include_directories(fib_shutdown_test PRIVATE . work)
+    target_link_libraries(fib_shutdown_test PRIVATE dev_api cli_api vrf_api utils
+        -Wl,--wrap=nn_mpls_config_load -Wl,--wrap=fib_os_mpls_configure -Wl,--wrap=fib_os_srv6_configure
+        -Wl,--wrap=g_async_queue_unref)
+    add_test(NAME fib_shutdown COMMAND fib_shutdown_test)
+    set_tests_properties(fib_shutdown PROPERTIES TIMEOUT 10)
+endif()
